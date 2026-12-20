@@ -1,0 +1,46 @@
+model: "qwen3.8:27b-mtp-q4_K_M"
+model_provider: "ollama"
+search_engine: "wikipedia"
+average_results_per_query: 0.48
+discovery:
+  mode: replay
+  set_id: "74a416b91758267e"
+results:
+  dataset: "Search Discovery"
+  total_questions: 100
+  source_based:
+    accuracy: "1.0% (1/100)"
+    iterations: 1
+    questions_per_iteration: 1
+    avg_time_per_question: "11.2s"
+    by_origin:
+      "pubmed":
+        questions: 50
+        graded: 50
+        correct: 1
+        source_checks: 50
+        source_matches: 0
+      "openalex":
+        questions: 50
+        graded: 50
+        correct: 0
+        source_checks: 50
+        source_matches: 0
+configuration:
+  temperature: N/A
+  context_window: 100000  # captured at benchmark start
+evaluator:
+  model: "qwen3.8:27b-mtp-q4_K_M"
+  provider: "ollama"
+  temperature: 0
+versions:
+  ldr_version: 2.0.8
+date_tested: 2026-12-18
+notes: >-
+  Academic v1 on an LDR development build. Qwen 3.8 drafted questions
+  from PubMed and OpenAlex snippets, with 50 questions per origin.
+  The source-based strategy used snippets only, with a limit of 10 results
+  and 5 filtered results. Primary search used public access.
+  LDR returned no sources on 56 of 100 questions. 21 of 100 questions
+  had at least one logged preview error. The same model answered and graded
+  in separate calls.

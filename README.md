@@ -2,7 +2,7 @@
 
 Community-submitted benchmark results for
 [Local Deep Research (LDR)](https://github.com/LearningCircuit/local-deep-research)
-on SimpleQA, BrowseComp, and xbench-DeepSearch.
+on SimpleQA, BrowseComp, xbench-DeepSearch and Search Discovery.
 
 This repository is the **source of truth** for raw YAML submissions,
 PR review, CI validation, and leaderboard regeneration. Aggregated
@@ -11,13 +11,52 @@ dataset for browsing and discovery:
 
 👉 **[huggingface.co/datasets/local-deep-research/ldr-benchmarks](https://huggingface.co/datasets/local-deep-research/ldr-benchmarks)**
 
+## Search Discovery · First results with Qwen 3.8
+
+In the **December 2026 pilot (v1)** we tested LDR on **200 questions across four
+engines**. The first fixed set pairs arXiv with Wikipedia. The second pairs
+PubMed with OpenAlex. **Qwen 3.8 27B** drafted and checked the second set.
+Both comparisons used Qwen for answering and grading in separate calls.
+
+Each row compares the same questions with different search engines. Each
+engine produced 200 grades. Totals combine the counts from both complete
+sets. These scores apply to the original v1 runs. As a copyright precaution,
+we omitted the excerpts from v2 and reworded 30 academic questions to reduce
+overlap with paper titles and abstracts. All 200 questions still ask for
+the same facts, with the same answers and sources. Compare future submissions
+using the [set IDs](METHODOLOGY.md#search-discovery).
+
+| Question origin | arXiv | Wikipedia | OpenAlex | PubMed |
+| --- | ---: | ---: | ---: | ---: |
+| arXiv abstracts | 52% (26/50) | 8% (4/50) | 36% (18/50) | 8% (4/50) |
+| Wikipedia previews | 64% (32/50) | 28% (14/50) | 50% (25/50) | 36% (18/50) |
+| PubMed snippets | 4% (2/50) | 2% (1/50) | 20% (10/50) | 88% (44/50) |
+| OpenAlex snippets | 2% (1/50) | 0% (0/50) | 30% (15/50) | 18% (9/50) |
+| **Original set** | **58% (58/100)** | **18% (18/100)** | **43% (43/100)** | **22% (22/100)** |
+| **Academic set** | **3% (3/100)** | **1% (1/100)** | **25% (25/100)** | **53% (53/100)** |
+| **All 200 questions** | **30.5% (61/200)** | **9.5% (19/200)** | **34% (68/200)** | **37.5% (75/200)** |
+
+The runs used the source-based strategy, snippets only and a 100,000-token
+context window. OpenAlex used a configured key. LDR abstained when a
+question had no sources and the grader counted a miss. This happened
+on 119 of 200 questions with Wikipedia. The results reflect provider
+availability, retrieval and model behavior. They cannot establish the
+size or coverage of any index.
+
+[View the summaries](results/discovery/source-based) · [Read the methodology](METHODOLOGY.md#search-discovery)
+
 ## Quick contribution path
 
 1. Run your benchmark from the LDR web UI at `/benchmark` (LDR v0.6.0+)
-2. On the *Benchmark Results* page, click the **YAML** button next to
-   your completed run — this downloads a pre-filled file
+2. On the *Benchmark Results* page, choose **Export** and **Download YAML
+   (summary)** on the completed run.
 3. Review the file:
    - Fill in any blank hardware / version fields you know
+   - For **Search Discovery**, use **Download YAML (summary)** with
+     **Include settings snapshot** unchecked. Submit only the summary
+     fields below and the optional Discovery counts. Omit endpoint URLs,
+     saved questions, reference evidence and extra metadata. Check free
+     text such as notes for private information before sharing.
    - For **BrowseComp** or **xbench** runs, strip any `examples:` block
      (required — these benchmarks prohibit plain-text question/answer
      sharing; see *Benchmark sharing policy* below)
@@ -25,10 +64,13 @@ dataset for browsing and discovery:
    ```
    results/{dataset}/{strategy}/{search_engine}/{model}_{YYYY-MM-DD}.yaml
    ```
-   - `{dataset}` — `simpleqa`, `browsecomp`, `xbench-deepsearch`
+   - `{dataset}` — `simpleqa`, `browsecomp`, `xbench-deepsearch`, `discovery`
    - `{strategy}` — e.g. `focused-iteration`, `source-based`,
      `langgraph-agent`, or any other LDR strategy (hyphenated form)
    - `{search_engine}` — e.g. `searxng`, `serper`, `tavily`
+   - If you run both Search Discovery sets on the same day, add a set name
+     before the date, for example `model_academic-v2_2026-12-20.yaml`.
+     Include the actual set ID in each summary.
 5. CI runs automatically on your PR, validating the schema and flagging
    any issues. A maintainer merges once checks pass.
 
@@ -47,12 +89,16 @@ results/                        # raw YAML submissions (source of truth)
     ...
   xbench-deepsearch/
     ...
+  discovery/
+    ...
 
 leaderboards/                   # auto-generated, do not edit by hand
   all.csv
   simpleqa.csv
   browsecomp.csv
   xbench-deepsearch.csv
+  discovery.csv
+  discovery-origins.csv          # one row per question origin and strategy
 
 scripts/
   validate_yamls.py             # schema + policy validator (CI)
@@ -92,7 +138,7 @@ hardware:
 
 # Benchmark Results
 results:
-  dataset: SimpleQA              # simpleqa | browsecomp | xbench_deepsearch
+  dataset: SimpleQA              # simpleqa | browsecomp | xbench_deepsearch | discovery
   total_questions: 200
 
   source_based:                  # any LDR strategy key; include as many
@@ -113,6 +159,7 @@ configuration:
 evaluator:
   model: anthropic/claude-3.7-sonnet
   provider: openai_endpoint
+  # Omit endpoint_url for Search Discovery.
   endpoint_url: https://openrouter.ai/api/v1
   temperature: 0
 
@@ -154,6 +201,7 @@ The path uses the hyphenated form (`source-based/`, `focused-iteration/`).
 | SimpleQA | `simpleqa` | `simpleqa` | ✅ Yes |
 | BrowseComp | `browsecomp` | `browsecomp` | ❌ No (encrypted, canary-protected) |
 | xbench-DeepSearch | `xbench_deepsearch` | `xbench-deepsearch` | ❌ No (encrypted) |
+| Search Discovery | `discovery` | `discovery` | ❌ Summary only |
 
 - **SimpleQA** is MIT-licensed and openly distributed. Full per-question
   examples are welcome in submissions.
@@ -164,6 +212,15 @@ The path uses the hyphenated form (`source-based/`, `focused-iteration/`).
 - **xbench-DeepSearch** is also distributed encrypted. The xbench team
   asks that plain-text questions/answers not be uploaded online. CI
   will reject any xbench submission containing an `examples:` block.
+- **Search Discovery** compares LDR configurations on a frozen set of
+  factual questions. The original set pairs arXiv with Wikipedia. The
+  academic set pairs PubMed with OpenAlex. Keep the two 100-question
+  sets separate by their set IDs. The validator accepts `Search Discovery` and
+  `discovery` under `results.dataset`. Submit a single-dataset summary
+  without `examples` or `settings`. The `discovery` block identifies the
+  set. The optional `by_origin` counts under each strategy let us rebuild
+  the grid in `discovery-origins.csv`. See [how to compare
+  replays](METHODOLOGY.md#search-discovery).
 
 > ⚠️ **If you are not sure whether it is safe to share the examples —
 > do not upload them.** Summary-only submissions (no `examples:` block)
@@ -180,6 +237,9 @@ When LDR adds support for a new benchmark dataset, update the
 
 Keep the `canonical_id` in sync with LDR's
 `src/local_deep_research/benchmarks/datasets/__init__.py` registry.
+When the first results arrive for a dataset, add its CSV to the
+`configs` list in `hf_README.md`. Check that every listed file exists in
+a fresh leaderboard build before syncing the card.
 
 ## Considerations for using the data
 
@@ -213,12 +273,10 @@ approximately 1% of responses. This means a 1–2 percentage-point
 difference is indistinguishable from grader error alone, regardless of
 sample size. Differences smaller than ~2–3 pp are not actionable.
 
-**Cross-run comparison requires identical conditions.** Large
-sample sizes cannot save a comparison where any of the following differ
-between runs: LDR version, strategy, grader model, random seed, or
-search engine. Each combination of these factors is a distinct
-experimental condition. See [`METHODOLOGY.md`](METHODOLOGY.md) for
-detail and a pre-flight checklist.
+**Change one factor at a time.** To compare models, hold the search
+engine, question set, LDR version, strategy and grader constant. To compare
+search engines, change only the primary engine. See
+[`METHODOLOGY.md`](METHODOLOGY.md) for details and a pre-flight checklist.
 
 **Timing is environment-dependent.** Compare `avg_time_per_question`
 with caution across different hardware and network setups.
@@ -290,6 +348,10 @@ python scripts/sync_to_hf.py --dry-run
 - **SimpleQA** © OpenAI, MIT License
 - **BrowseComp** © OpenAI
 - **xbench** © xbench team
+- **Search Discovery** uses LDR's question sets. This repository publishes
+  run summaries only. The US National Library of Medicine (NLM) provided
+  the PubMed records used for the pilot. That snapshot may be outdated or
+  inaccurate. NLM does not endorse this benchmark. See the [NLM terms](https://www.nlm.nih.gov/databases/download.html).
 - **Local Deep Research** © the LDR community
 
 ## Citation
@@ -310,7 +372,7 @@ collection:
 
 ## License
 
-**TBD.** License not yet chosen — likely CC BY 4.0 for the whole repo,
-or MIT, pending discussion. Individual benchmark datasets (SimpleQA,
-BrowseComp, xbench) retain their own upstream licenses regardless —
-see the *Attribution* section.
+This repository has no repository-wide license yet. The [Hugging Face
+dataset card](hf_README.md#license) specifies CC BY 4.0 for the published
+results collection. The underlying benchmarks and referenced third-party
+works retain their own terms. See [Attribution](#attribution).

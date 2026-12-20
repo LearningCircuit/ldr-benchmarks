@@ -25,6 +25,106 @@ prompt template) changes what the score measures.
 
 ---
 
+## Search Discovery
+
+LDR registers **Search Discovery** as `discovery`. The two fixed sets each
+have 100 questions. The original set has 50 based on arXiv abstracts and
+50 based on Wikipedia previews. The academic set has 50 PubMed and 50
+OpenAlex questions, drawn from the same five topic searches per adapter.
+In live mode a model makes new questions from randomly sampled search
+results. A separate call checks each reference answer against its passage.
+LDR saves the set and gives the research step only the question.
+
+| Full fixed set | Question origins | Public v2 ID | December pilot v1 ID |
+| --- | --- | --- | --- |
+| Original | arXiv and Wikipedia | `d4e0dace65365cd4` | `8fa53e402798bb1c` |
+| Academic | PubMed and OpenAlex | `189f3823763a183b` | `74a416b91758267e` |
+
+The eight December 2026 pilot summaries retain their v1 IDs. As a copyright
+precaution, we omitted the excerpts from v2 and reworded 30 academic
+questions (19 from PubMed and 11 from OpenAlex) to reduce overlap with
+paper titles and abstracts. The other 170 questions retain their original
+wording. All 200 questions keep the same target facts, answers, source
+references and order. Compare runs within the same version and set.
+
+These IDs apply to the full sets in their original order. Use the ID from
+the run when comparing samples or live sets. The validator checks the size
+and any reported origin counts against the four known IDs. It cannot verify
+individual answers or reconstruct a question set from a summary.
+
+Use the summary YAML for a single dataset. Keep examples, settings,
+source URLs and question files out of submissions. The optional top-level
+`discovery` mapping contains two fields.
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `fixed` uses bundled questions, `live` generates new ones, and `replay` reuses a saved set. |
+| `set_id` | The quoted 16-character hexadecimal fingerprint that LDR displays for the ordered questions and their references. |
+
+Match the set IDs before comparing runs. A replay can reuse either a live
+set or a fixed set. A matching seed or sample size cannot identify a live
+set. Older summaries without these fields have unknown provenance. Keep
+them separate from fixed-set comparisons. In particular, two 100-question
+runs with different set IDs can measure very different search tasks.
+Report between 1 and 100 questions in `results.total_questions`. Include
+ungraded questions in this total. Use only graded answers in the accuracy
+fraction. A run needs at least one grade to appear on the leaderboard.
+
+**Rebuilding a grid from summaries**
+
+When a strategy has a `by_origin` block, the builder writes one row per
+origin to `discovery-origins.csv`. The overall leaderboard still has one
+entry for that strategy. To compare search engines, filter to the same
+set ID and configuration. Use `origin_engine` for the rows and
+`search_engine` for the columns. For example, an arXiv question answered
+with PubMed contributes to the arXiv row and the PubMed column.
+
+To compare all four origins, prepare one grid per fixed set and stack
+their origin rows. Each row should have the same questions in every engine
+column. Leave untested cells blank. Combine totals only when every engine
+completed the same sets, and sum the counts before calculating percentages.
+The source match count tracks original URLs. A DOI link and a PubMed record
+can identify the same paper while having different URLs.
+
+Here is a synthetic summary with three grades on four questions.
+
+```yaml
+model: "sample-model"
+model_provider: "ollama"
+search_engine: "pubmed"
+discovery:
+  mode: replay
+  set_id: "0011223344556677"
+results:
+  dataset: "Search Discovery"
+  total_questions: 4
+  source_based:
+    accuracy: "66.7% (2/3)"
+    by_origin:
+      arxiv: {questions: 2, graded: 1, correct: 0, source_checks: 2, source_matches: 1}
+      wikipedia: {questions: 2, graded: 2, correct: 2, source_checks: 2, source_matches: 0}
+```
+
+For each origin, `questions` includes ungraded items. Divide `correct` by
+`graded` for accuracy and `source_matches` by `source_checks` for source
+recovery. Leave a rate blank when its denominator is zero. Sum counts
+across origins before dividing for an overall score. A leaderboard entry
+needs at least one graded question for each strategy. The validator
+checks the totals and the percentage rounded to one decimal place.
+
+Read each score as the share of graded questions answered correctly.
+Report missing grades and count how often no source was returned. For
+paired analysis, match questions locally and report the number of cases
+where each run alone was correct. Share only aggregate counts. Original
+source recovery is a separate URL check. A correct answer can come from
+a different source or from prior model knowledge. A failed search cannot
+establish that a paper is absent from an index.
+
+This is a small, topic-specific sample. Live questions depend on which
+engine generated the source material. Public fixed questions may appear
+in training data. A model grading its own answers can make correlated
+mistakes. Treat differences on one set as leads for follow-up experiments.
+
 ## Confidence intervals for a single run
 
 A reported accuracy of "91%" is a point estimate. The true accuracy
@@ -92,9 +192,8 @@ differences smaller than ~2–3 pp.
 
 ## When two runs cannot be compared
 
-Statistical power is only one requirement. Even with large sample sizes,
-a comparison is unreliable if **any** of the following differ between
-the two runs:
+Statistical power is only one requirement. When more than one of these
+factors changes, it can be hard to tell which change explains a difference.
 
 | Factor | Why it matters |
 |---|---|
@@ -105,8 +204,9 @@ the two runs:
 | **Search engine** | Tavily, SearXNG, Serper, and Brave retrieve different content. Engine latency also affects what gets retrieved within per-query time limits. |
 
 Treat each combination of `(ldr_version, strategy, search_engine,
-grader_model, seed)` as a distinct experimental condition. Only compare
-runs within the same condition.
+grader_model, seed)` as a distinct experimental condition. Vary only the
+factor under study. When comparing search engines on Search Discovery,
+keep the model and saved question set fixed too.
 
 ---
 
@@ -146,9 +246,8 @@ underestimate of true accuracy.
    output. Look at a handful of graded examples, not just the summary
    score.
 3. **Check search retrieval before trusting accuracy numbers.** If
-   `average_results_per_query` is 0 or very low, the model is answering
-   from memory, not from search. The accuracy number then measures the
-   model and not LDR.
+   `average_results_per_query` is 0 or very low, inspect the saved results
+   for search failures, abstentions and answers without supporting sources.
 4. **Scale up only after sanity checks pass.** 100 examples for a
    single-configuration result; 200+ if you plan to compare
    configurations.
@@ -204,7 +303,8 @@ Before acting on a benchmark result or publishing a comparison:
 - [ ] `total_questions` ≥ 200 for a head-to-head comparison
 - [ ] Same `--seed` used across all compared runs
 - [ ] Same `ldr_version`, `strategy`, `search_engine`, and
-      `evaluator.model` across compared runs
+      `evaluator.model` except for the factor under study
+- [ ] For Search Discovery, matching question-set fingerprints
 - [ ] Observed difference > margin of error for each individual run
 - [ ] Observed difference > ~2–3 pp (minimum above grader noise floor)
 - [ ] `average_results_per_query` > 0 (search is actually running)
