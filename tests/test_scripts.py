@@ -277,6 +277,297 @@ class TestBenchmarkSlugLookup(unittest.TestCase):
             "some-new-bench")
 
 
+class TestDiscovery(TmpDirTestCase):
+    """LDR exports a display name, while programmatic runs use the registry ID."""
+
+    ORIGINS = (
+        '    by_origin:\n'
+        '      "arxiv": {questions: 5, graded: 5, correct: 5, '
+        'source_checks: 5, source_matches: 3}\n'
+        '      "wikipedia": {questions: 5, graded: 5, correct: 3, '
+        'source_checks: 5, source_matches: 0}\n'
+    )
+
+    def submit(self, dataset="Search Discovery", extra=""):
+        summary = dedent(f"""\
+            model: test-model
+            model_provider: ollama
+            search_engine: serper
+            results:
+              dataset: "{dataset}"
+              total_questions: 10
+              source_based:
+                accuracy: "80.0% (8/10)"
+        """)
+        return _write(
+            self.tmp_path,
+            "results/discovery/source-based/serper/sample.yaml",
+            summary + extra,
+        )
+
+    def test_ui_replay_reaches_combined_and_discovery_csv(self):
+        _make_valid_fixture(self.tmp_path)
+        path = self.submit(extra='discovery:\n  mode: replay\n  set_id: "0011223344556677"\n')
+        self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+        out = _run_build(self.tmp_path)
+        [row] = _read_csv(out / "discovery.csv")
+        self.assertEqual(row["discovery_set_id"], "0011223344556677")
+        self.assertEqual(row["discovery_mode"], "replay")
+        self.assertEqual((row["correct"], row["total"]), ("8", "10"))
+        self.assertIn(row, _read_csv(out / "all.csv"))
+        self.assertNotIn("discovery_mode", _read_csv(out / "simpleqa.csv")[0])
+
+    def test_summary_without_provenance_does_not_imply_fixed(self):
+        path = self.submit("discovery")
+        self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+        [row] = _read_csv(_run_build(self.tmp_path) / "discovery.csv")
+        self.assertEqual(row["discovery_set_id"], "")
+        self.assertEqual(row["discovery_mode"], "")
+
+    def test_grid_separates_origin_from_search_engine(self):
+        extra = self.ORIGINS + 'discovery:\n  mode: fixed\n  set_id: "abcd123400000001"\n'
+        path = self.submit(extra=extra)
+        self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+        out = _run_build(self.tmp_path)
+        self.assertEqual(len(_read_csv(out / "all.csv")), 1)
+        grid = _read_csv(out / "discovery-origins.csv")
+        self.assertEqual([r["origin_engine"] for r in grid], ["arxiv", "wikipedia"])
+        self.assertEqual([r["accuracy_pct"] for r in grid], ["100.0", "60.0"])
+        self.assertEqual([r["source_matches"] for r in grid], ["3", "0"])
+        for row in grid:
+            self.assertEqual(row["search_engine"], "serper")
+            self.assertEqual(row["discovery_set_id"], "abcd123400000001")
+            self.assertEqual(row["strategy"], "source_based")
+
+    def test_equal_size_discovery_sets_stay_separate_for_one_engine(self):
+        fixed = self.submit(
+            extra=self.ORIGINS + 'discovery:\n  mode: fixed\n  set_id: "abcd123400000001"\n'
+        )
+        fixed = fixed.rename(fixed.with_name("original.yaml"))
+        academic = self.ORIGINS.replace("arxiv", "pubmed").replace("wikipedia", "openalex")
+        replay = self.submit(
+            extra=academic + 'discovery:\n  mode: replay\n  set_id: "abcd123400000002"\n'
+        )
+        for path in (fixed, replay):
+            self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+        out = _run_build(self.tmp_path)
+        runs = _read_csv(out / "discovery.csv")
+        self.assertCountEqual(
+            [row["discovery_set_id"] for row in runs],
+            ["abcd123400000001", "abcd123400000002"],
+        )
+        grid = _read_csv(out / "discovery-origins.csv")
+        self.assertCountEqual(
+            [(r["discovery_set_id"], r["origin_engine"]) for r in grid],
+            [
+                ("abcd123400000001", "arxiv"),
+                ("abcd123400000001", "wikipedia"),
+                ("abcd123400000002", "openalex"),
+                ("abcd123400000002", "pubmed"),
+            ],
+        )
+
+    def test_ungraded_origin_is_blank_and_does_not_change_the_denominator(self):
+        origins = self.ORIGINS.replace("graded: 5, correct: 3", "graded: 0, correct: 0")
+        extra = origins + 'discovery:\n  mode: live\n  set_id: "abcd123400000002"\n'
+        path = self.submit(extra=extra)
+        text = path.read_text(encoding="utf-8").replace("80.0% (8/10)", "100.0% (5/5)")
+        path.write_text(text, encoding="utf-8")
+        self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+        out = _run_build(self.tmp_path)
+        first, second = _read_csv(out / "discovery-origins.csv")
+        self.assertEqual(first["accuracy_pct"], "100.0")
+        self.assertEqual(second["accuracy_pct"], "")
+        self.assertEqual(second["questions"], "5")
+        self.assertEqual(_read_csv(out / "discovery.csv")[0]["total"], "5")
+
+    def test_rejects_bad_origin_counts_and_contradictory_totals(self):
+        for extra in (
+            "    by_origin: {}\n",
+            self.ORIGINS.replace("source_matches: 3", "source_matches: 6"),
+            self.ORIGINS.replace("source_checks: 5", "source_checks: false"),
+            self.ORIGINS.replace("graded: 5", "graded: -1"),
+            self.ORIGINS.replace("questions: 5", "questions: 6"),
+            self.ORIGINS.replace("correct: 3", "correct: 2"),
+            self.ORIGINS.replace("arxiv", "example.org"),
+            self.ORIGINS.replace("graded: 5, ", ""),
+        ):
+            with self.subTest(extra=extra):
+                path = self.submit(extra=extra)
+                self.assertTrue(validate_yamls.check_file(path, self.tmp_path / "results"))
+
+    def test_discovery_only_accepts_summaries(self):
+        for extra in (
+            "examples: []\n", "settings: {}\n", "discovery:\n  examples: []\n",
+            "    examples: []\n", "metadata:\n  settings_snapshot: {}\n",
+            "evaluator:\n  endpoint_url: https://example.org\n",
+            "details:\n  - question: test\n",
+            "metadata:\n  source:\n    url: https://example.org\n",
+            "details:\n  - grader_response: test\n",
+            "metadata:\n  Settings-Snapshot: {}\n",
+            "metadata:\n  questions: [synthetic]\n",
+            "details:\n  - passage: test\n",
+            "details:\n  - sourceUrl: https://example.org\n",
+            "details:\n  - datasets_config: {}\n",
+            "details:\n  - abstract: synthetic\n",
+            "metadata:\n  research_id: sample\n",
+            "metadata:\n  items: [sample]\n",
+            "configuration:\n  context_window: [sample]\n",
+            "    notes: [sample]\n",
+            "by_origin: {}\n",
+        ):
+            with self.subTest(extra=extra):
+                path = self.submit(extra=extra)
+                errors = validate_yamls.check_file(path, self.tmp_path / "results")
+                self.assertTrue(errors)
+
+    def test_summary_shape_matches_the_csv_reader(self):
+        for extra in (
+            "configuration: sample\n", "versions: [sample]\n", "test_details: sample\n",
+            "evaluator: [sample]\n", "notes: [sample]\n", "contributor: 1\n",
+            "hardware: [sample]\n", "    iterations: [sample]\n",
+        ):
+            with self.subTest(extra=extra):
+                path = self.submit(extra=extra)
+                self.assertTrue(validate_yamls.check_file(path, self.tmp_path / "results"))
+        path = self.submit(extra="notes: '   '\n")
+        self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+        [row] = _read_csv(_run_build(self.tmp_path) / "discovery.csv")
+        self.assertEqual(row["notes"], "")
+
+    def test_discovery_accepts_standard_summary_metadata(self):
+        extra = dedent("""\
+            configuration:
+              context_window: 8192
+              context_window_unrestricted: true
+              temperature: 0
+              max_tokens:
+              local_provider_context_window_size: 8192
+            test_details:
+              rate_limiting_issues: false
+              date_tested: 2026-01-02
+              search_failures: 0
+            versions:
+              ldr_version: "test"
+              ollama_version:
+            hardware:
+              gpu: "test"
+              cpu: "test"
+              ram: "16 GB"
+            evaluator:
+              model: "test-model"
+              provider: "ollama"
+              temperature: 0
+            notes: "Sample run."
+        """)
+        path = self.submit(extra=self.ORIGINS + extra)
+        self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+        [row] = _read_csv(_run_build(self.tmp_path) / "discovery.csv")
+        self.assertEqual((row["date_tested"], row["temperature"]), ("2026-01-02", "0"))
+
+    def test_validate_scores_even_without_an_origin_grid(self):
+        path = self.submit()
+        original = path.read_text(encoding="utf-8")
+        for value in [
+            '"140% (14/10)"', '"0% (0/0)"', '"90.0% (8/10)"', '"50% (6/12)"',
+            '"-1%"', 'true', '.nan', '.inf', '"invalid 1"', '"12..5%"', '"50% (5/10"',
+        ]:
+            with self.subTest(value=value):
+                text = original.replace('"80.0% (8/10)"', value)
+                path.write_text(text, encoding="utf-8")
+                self.assertTrue(validate_yamls.check_file(path, self.tmp_path / "results"))
+        for value in ['"50%"', '75.0', '"(3/5)"', '"3/5"', '"80.0% (4/5)"']:
+            with self.subTest(value=value):
+                text = original.replace('"80.0% (8/10)"', value)
+                path.write_text(text, encoding="utf-8")
+                self.assertEqual(validate_yamls.check_file(path, self.tmp_path / "results"), [])
+
+    def test_dataset_name_must_be_text_before_alias_matching(self):
+        path = self.submit()
+        original = path.read_text(encoding="utf-8")
+        for value in ('["Search Discovery"]', '{Search: Discovery}'):
+            with self.subTest(value=value):
+                text = original.replace('"Search Discovery"', value)
+                path.write_text(text, encoding="utf-8")
+                errors = validate_yamls.check_file(path, self.tmp_path / "results")
+                self.assertIn("results.dataset must be a string.", errors)
+
+    def test_bad_strategy_or_size_is_rejected_without_an_exception(self):
+        path = self.submit()
+        original = path.read_text(encoding="utf-8")
+        for text in [
+            original.replace("source_based:", "123:"),
+            original.replace("source_based:", "false:"),
+            original.replace("total_questions: 10", "total_questions: true"),
+            original.replace("total_questions: 10", "total_questions: 101"),
+            original.replace("total_questions: 10", "total_questions: 0"),
+        ]:
+            path.write_text(text, encoding="utf-8")
+            self.assertTrue(validate_yamls.check_file(path, self.tmp_path / "results"))
+
+    def test_full_set_ids_require_the_right_size_and_origins(self):
+        results = self.tmp_path / "results"
+        for original, academic in [
+            ("8fa53e402798bb1c", "74a416b91758267e"),
+            ("d4e0dace65365cd4", "189f3823763a183b"),
+        ]:
+            with self.subTest(original=original, academic=academic):
+                path = self.submit(extra=self.ORIGINS + 'discovery:\n  mode: replay\n'
+                                   f'  set_id: "{original}"\n')
+                self.assertTrue(validate_yamls.check_file(path, results))
+                text = path.read_text(encoding="utf-8").replace("questions: 10", "questions: 100")
+                full = text.replace("questions: 5", "questions: 50")
+                path.write_text(full, encoding="utf-8")
+                self.assertEqual(validate_yamls.check_file(path, results), [])
+                wrong_split = full.replace("questions: 50", "questions: 51", 1)
+                wrong_split = wrong_split.replace("questions: 50", "questions: 49")
+                for wrong in [wrong_split, full.replace(original, academic)]:
+                    path.write_text(wrong, encoding="utf-8")
+                    self.assertTrue(validate_yamls.check_file(path, results))
+                adapted = full.replace(original, academic).replace(
+                    '"arxiv"', '"pubmed"'
+                ).replace('"wikipedia"', '"openalex"')
+                path.write_text(adapted, encoding="utf-8")
+                self.assertEqual(validate_yamls.check_file(path, results), [])
+
+    def test_rebuild_clears_previous_discovery_rows(self):
+        self.submit(extra=self.ORIGINS)
+        out = _run_build(self.tmp_path)
+        grid = out / "discovery-origins.csv"
+        self.assertEqual(len(_read_csv(grid)), 2)
+        path = self.submit()
+        _run_build(self.tmp_path)
+        self.assertEqual(_read_csv(grid), [])
+        self.assertEqual(len(_read_csv(out / "discovery.csv")), 1)
+        path.unlink()
+        _run_build(self.tmp_path)
+        self.assertEqual(_read_csv(out / "discovery.csv"), [])
+        self.assertEqual(_read_csv(out / "all.csv"), [])
+
+    def test_grid_requires_an_overall_score_in_range(self):
+        for counts, accuracy in [
+            (self.ORIGINS.replace("correct: 3", "correct: 5"), "100.01% (10/10)"),
+            (self.ORIGINS.replace("graded: 5, correct: 5", "graded: 0, correct: 0")
+                         .replace("graded: 5, correct: 3", "graded: 0, correct: 0"), "0% (0/0)"),
+        ]:
+            with self.subTest(accuracy=accuracy):
+                path = self.submit(extra=counts)
+                text = path.read_text(encoding="utf-8").replace("80.0% (8/10)", accuracy)
+                path.write_text(text, encoding="utf-8")
+                self.assertTrue(validate_yamls.check_file(path, self.tmp_path / "results"))
+
+    def test_invalid_provenance_is_rejected(self):
+        for extra in (
+            "discovery: []\n",
+            "discovery:\n  mode: unknown\n  set_id: abcdef0123456789\n",
+            "discovery:\n  mode: live\n  set_id: invalid\n",
+            "discovery:\n  mode: fixed\n",
+        ):
+            with self.subTest(extra=extra):
+                path = self.submit(extra=extra)
+                self.assertTrue(validate_yamls.check_file(path, self.tmp_path / "results"))
+
+
 class TestBuildLeaderboardsEndToEnd(TmpDirTestCase):
     def test_produces_expected_csvs(self):
         _make_valid_fixture(self.tmp_path)

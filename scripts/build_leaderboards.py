@@ -92,6 +92,11 @@ BENCHMARKS: list[BenchmarkEntry] = [
         "path_slug": "xbench-deepsearch",
         "accepted_names": {"xbench_deepsearch", "xbench-deepsearch", "xbenchdeepsearch"},
     },
+    {
+        "canonical_id": "discovery",
+        "path_slug": "discovery",
+        "accepted_names": {"discovery", "Search Discovery"},
+    },
 ]
 
 
@@ -168,7 +173,51 @@ def iter_strategy_blocks(
             yield key, value
 
 
-def rows_from_yaml(path: Path) -> list[dict[str, Any]]:
+def discovery_columns(dataset: str, data: dict[str, Any]) -> dict[str, str]:
+    """Keep provenance blank for older Discovery summaries and omit it elsewhere."""
+    if lookup_benchmark_slug(dataset) != "discovery":
+        return {}
+    discovery = data.get("discovery")
+    if not isinstance(discovery, dict):
+        discovery = {}
+    return {
+        "discovery_mode": discovery.get("mode", ""),
+        "discovery_set_id": discovery.get("set_id", ""),
+    }
+
+
+ORIGIN_FIELDS = [
+    "discovery_set_id", "discovery_mode", "origin_engine", "search_engine",
+    "model", "model_provider", "strategy", "evaluator_model", "ldr_version",
+    "date_tested", "questions", "graded", "correct", "accuracy_pct",
+    "source_checks", "source_matches", "source_file",
+]
+DISCOVERY_FIELDS = [*COLUMNS, "discovery_mode", "discovery_set_id"]
+
+
+def discovery_origins(row: dict[str, Any], block: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Keep the per-origin comparison separate from the one-row-per-run leaderboard."""
+    origins = block.get("by_origin")
+    if "discovery_mode" not in row or not isinstance(origins, dict):
+        return
+    for engine, counts in sorted(origins.items()):
+        # The validator checks the field set, denominators and strategy totals.
+        graded = counts["graded"]
+        yield {
+            **{key: row.get(key, "") for key in ORIGIN_FIELDS},
+            "origin_engine": engine,
+            "questions": counts["questions"],
+            "graded": graded,
+            "correct": counts["correct"],
+            "accuracy_pct": round(100 * counts["correct"] / graded, 2) if graded else "",
+            "source_checks": counts["source_checks"],
+            "source_matches": counts["source_matches"],
+        }
+
+
+def rows_from_yaml(
+    path: Path, *, origin_rows: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
     except Exception as e:
@@ -210,11 +259,13 @@ def rows_from_yaml(path: Path) -> list[dict[str, Any]]:
             contributor = ""
             contributor_source = ""
 
+    dataset = str(results_block.get("dataset", "")).strip()
+    extra = discovery_columns(dataset, data)
     rows: list[dict[str, Any]] = []
     for strategy_key, strategy_block in iter_strategy_blocks(results_block):
         pct, correct, total = parse_accuracy(strategy_block.get("accuracy"))
         rows.append({
-            "dataset": str(results_block.get("dataset", "")).strip(),
+            "dataset": dataset,
             "model": data.get("model", ""),
             "model_provider": data.get("model_provider", ""),
             "quantization": data.get("quantization", "") or "",
@@ -240,12 +291,12 @@ def rows_from_yaml(path: Path) -> list[dict[str, Any]]:
             "date_tested": date_tested,
             "contributor": contributor,
             "contributor_source": contributor_source,
-            "notes": (
-                (data.get("notes", "") or "").strip().splitlines()[0]
-                if data.get("notes") else ""
-            ),
+            "notes": next(iter((data.get("notes") or "").strip().splitlines()), ""),
             "source_file": str(path.as_posix()),
+            **extra,
         })
+        if origin_rows is not None:
+            origin_rows.extend(discovery_origins(rows[-1], strategy_block))
     if not rows:
         print(f"[warn] {path}: no strategy blocks found under results:", file=sys.stderr)
     return rows
@@ -255,7 +306,9 @@ def slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "unknown"
 
 
-def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+def write_csv(
+    path: Path, rows: list[dict[str, Any]], *, columns: list[str] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
     def sort_key(r: dict[str, Any]) -> tuple[float, str, str]:
@@ -264,7 +317,12 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         return (pct_val, str(r.get("date_tested", "")), str(r.get("model", "")))
     rows_sorted = sorted(rows, key=sort_key)
     with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=COLUMNS)
+        # Preserve the schema of existing per-dataset CSVs.
+        if columns is None:
+            columns = COLUMNS
+            if any("discovery_mode" in row for row in rows):
+                columns = DISCOVERY_FIELDS
+        writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
         writer.writerows(rows_sorted)
 
@@ -282,20 +340,27 @@ def main() -> int:
     yaml_files = sorted(args.results_dir.rglob("*.yaml")) + sorted(args.results_dir.rglob("*.yml"))
     if not yaml_files:
         print(f"no YAML files found under {args.results_dir}")
-        # Still write empty leaderboards so the files exist.
-        write_csv(args.out_dir / "all.csv", [])
-        return 0
 
     all_rows: list[dict[str, Any]] = []
+    origin_rows: list[dict[str, Any]] = []
     per_dataset: dict[str, list[dict[str, Any]]] = {}
     for path in yaml_files:
-        for row in rows_from_yaml(path):
+        for row in rows_from_yaml(path, origin_rows=origin_rows):
             all_rows.append(row)
             per_dataset.setdefault(lookup_benchmark_slug(row["dataset"]), []).append(row)
 
     write_csv(args.out_dir / "all.csv", all_rows)
     for dataset_slug, rows in per_dataset.items():
         write_csv(args.out_dir / f"{dataset_slug}.csv", rows)
+    # A rebuild into an existing directory must not leave the previous
+    # comparison visible after a submission or its breakdown was removed.
+    discovery = args.out_dir / "discovery.csv"
+    origins = args.out_dir / "discovery-origins.csv"
+    if "discovery" not in per_dataset and discovery.is_file():
+        write_csv(discovery, [], columns=DISCOVERY_FIELDS)
+    if origin_rows or origins.is_file():
+        write_csv(origins, origin_rows, columns=ORIGIN_FIELDS)
+        print(f"wrote discovery-origins.csv ({len(origin_rows)} rows)")
 
     print(f"wrote all.csv ({len(all_rows)} rows)")
     for dataset_slug, rows in sorted(per_dataset.items()):

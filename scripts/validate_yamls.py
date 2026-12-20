@@ -13,7 +13,7 @@ Checks:
 - Each strategy block has `accuracy` that parses
 - Path matches `results/{dataset_slug}/{strategy_slug}/{search_engine}/{file}`
 - Dataset + strategy + search_engine in the path match the YAML contents
-- For BrowseComp and xbench datasets: no `examples:` key allowed
+- BrowseComp, xbench and Search Discovery accept summary data only
 - No obviously sensitive strings (api key patterns, emails in notes)
 """
 
@@ -63,6 +63,12 @@ BENCHMARKS: list[BenchmarkEntry] = [
         "accepted_names": {"xbench_deepsearch", "xbench-deepsearch", "xbenchdeepsearch"},
         "restricted": True,
     },
+    {
+        "canonical_id": "discovery",
+        "path_slug": "discovery",
+        "accepted_names": {"discovery", "Search Discovery"},
+        "restricted": True,
+    },
 ]
 
 
@@ -81,6 +87,15 @@ def lookup_benchmark(name: str) -> BenchmarkEntry | None:
 
 REQUIRED_TOP_LEVEL = ["model", "model_provider", "search_engine", "results"]
 RESERVED_RESULT_KEYS = {"dataset", "total_questions"}
+
+# A subset or a different ordering has its own ID. Check both versions
+# of each complete set against their known origin counts.
+DISCOVERY_SETS = {
+    "8fa53e402798bb1c": {"arxiv": 50, "wikipedia": 50},
+    "74a416b91758267e": {"pubmed": 50, "openalex": 50},
+    "d4e0dace65365cd4": {"arxiv": 50, "wikipedia": 50},
+    "189f3823763a183b": {"pubmed": 50, "openalex": 50},
+}
 
 SENSITIVE_PATTERNS = [
     (re.compile(r"sk-[A-Za-z0-9]{20,}"), "OpenAI-style API key"),
@@ -102,6 +117,153 @@ def parse_accuracy(raw: object) -> bool:
     if isinstance(raw, int | float):
         return True
     return bool(re.search(r"[\d.]+", str(raw)))
+
+
+# Mirror the summary exporter and the documented community template. A
+# Discovery submission has no per-question fields or arbitrary nested blobs.
+DISCOVERY_FIELDS = {
+    "model", "model_provider", "quantization", "search_engine", "search_provider_version",
+    "average_results_per_query", "contributor", "date_tested", "notes", "strategy",
+}
+DISCOVERY_SECTIONS = {
+    "configuration": {
+        "context_window", "context_window_unrestricted", "temperature", "max_tokens",
+        "local_provider_context_window_size",
+    },
+    "hardware": {"gpu", "ram", "cpu"},
+    "evaluator": {"model", "provider", "temperature"},
+    "versions": {"ldr_version", "ollama_version", "searxng_version"},
+    "test_details": {"date_tested", "rate_limiting_issues", "search_failures"},
+}
+DISCOVERY_METRICS = {
+    "accuracy", "iterations", "questions_per_iteration", "avg_time_per_question",
+    "total_tokens_used",
+}
+
+
+def summary_fields(block: object, allowed: set[str]) -> bool:
+    return (
+        isinstance(block, dict)
+        and block.keys() <= allowed
+        and not any(isinstance(v, dict | list | set | bytes) for v in block.values())
+    )
+
+
+def valid_discovery_metadata(data: dict) -> bool:
+    fields = {k: v for k, v in data.items()
+              if k not in DISCOVERY_SECTIONS and k not in {"results", "discovery"}}
+    if not summary_fields(fields, DISCOVERY_FIELDS):
+        return False
+    for key in ("model", "model_provider", "search_engine"):
+        if not isinstance(fields.get(key), str) or not fields[key].strip():
+            return False
+    for key in ("notes", "contributor"):
+        if fields.get(key) is not None and not isinstance(fields[key], str):
+            return False
+    return all(
+        data.get(key) is None or summary_fields(data[key], allowed)
+        for key, allowed in DISCOVERY_SECTIONS.items()
+    )
+
+
+def valid_discovery_score(
+    raw: object, total: int, counts: tuple[int, int] | None = None,
+) -> bool:
+    """A grid needs explicit graded counts. Older summaries may give just a score."""
+    if isinstance(raw, int | float):
+        return counts is None and not isinstance(raw, bool) and 0 <= raw <= 100
+    if not isinstance(raw, str):
+        return False
+    value = raw.strip()
+    fraction = r"(\d{1,3})\s*/\s*(\d{1,3})"
+    if re.fullmatch(fraction, value):
+        value = f"({value})"
+    match = re.fullmatch(rf"(?:(\d{{1,3}}(?:\.\d+)?)\s*%\s*)?(?:\({fraction}\))?", value)
+    if not match or (match[1] and float(match[1]) > 100):
+        return False
+    pct = float(match[1]) if match[1] else None
+    if not match[2]:
+        return counts is None and pct is not None
+    correct, graded = int(match[2]), int(match[3])
+    return (
+        0 < graded <= total and correct <= graded
+        and (counts is None or (pct is not None and counts == (correct, graded)))
+        and (pct is None or abs(pct - 100 * correct / graded) <= 0.050001)
+    )
+
+
+def check_origin_counts(
+    block: dict, total: int, expected: dict[str, int] | None,
+) -> list[str]:
+    """A strategy can report counts by source engine alongside its accuracy."""
+    origins = block["by_origin"]
+    if not isinstance(origins, dict) or not origins:
+        return ["by_origin must map each source engine to its counts."]
+
+    fields = {"questions", "graded", "correct", "source_checks", "source_matches"}
+    sizes: dict[str, int] = {}
+    graded = correct = 0
+    for engine, counts in origins.items():
+        if not isinstance(engine, str) or not re.fullmatch(r"[a-z0-9_]{1,64}", engine):
+            return ["Invalid source engine under by_origin."]
+        if (not isinstance(counts, dict) or set(counts) != fields
+                or any(type(n) is not int or n < 0 for n in counts.values())):
+            return ["Expected nonnegative integer counts for " + ", ".join(sorted(fields))]
+        size = counts["questions"]
+        if (size == 0 or not counts["correct"] <= counts["graded"] <= size
+                or not counts["source_matches"] <= counts["source_checks"] <= size):
+            return ["Inconsistent grade or source counts under by_origin."]
+        sizes[engine] = size
+        graded += counts["graded"]
+        correct += counts["correct"]
+
+    errors = []
+    if sum(sizes.values()) != total:
+        errors.append("by_origin question counts must sum to results.total_questions.")
+    if expected is not None and sizes != expected:
+        errors.append("by_origin must match the origins and sizes of the specified fixed set.")
+    if not valid_discovery_score(block.get("accuracy"), total, (correct, graded)):
+        errors.append("by_origin must match the graded accuracy, e.g. '75.0% (3/4)'.")
+    return errors
+
+
+def check_discovery_summary(data: dict) -> list[str]:
+    """Keep live evidence private and validate optional question-set provenance."""
+    errors = []
+    if not valid_discovery_metadata(data):
+        errors.append("Use only the Search Discovery summary fields without examples or settings.")
+    expected = None
+    if "discovery" in data:
+        provenance = data["discovery"]
+        if not isinstance(provenance, dict) or set(provenance) != {"mode", "set_id"}:
+            return [*errors, "discovery must contain only mode and set_id."]
+        if provenance["mode"] not in ("fixed", "live", "replay"):
+            errors.append("discovery.mode must be fixed, live or replay.")
+        set_id = provenance["set_id"]
+        if not isinstance(set_id, str) or not re.fullmatch(r"[a-f0-9]{16}", set_id):
+            errors.append("discovery.set_id must be a quoted 16-character hexadecimal string.")
+        else:
+            expected = DISCOVERY_SETS.get(set_id)
+
+    results = data["results"]
+    total = results.get("total_questions")
+    if type(total) is not int or not 1 <= total <= 100:
+        return [*errors, "Search Discovery requires 1 to 100 total_questions."]
+    if expected and total != sum(expected.values()):
+        errors.append("A full Search Discovery set ID requires the full question count.")
+    for key, block in results.items():
+        if key in RESERVED_RESULT_KEYS:
+            continue
+        if not isinstance(block, dict) or not summary_fields(
+            {k: v for k, v in block.items() if k != "by_origin"}, DISCOVERY_METRICS,
+        ):
+            errors.append("Each Search Discovery strategy must contain only summary metrics.")
+            continue
+        if "by_origin" in block:
+            errors.extend(check_origin_counts(block, total, expected))
+        elif not valid_discovery_score(block.get("accuracy"), total):
+            errors.append("Invalid Search Discovery accuracy or graded count.")
+    return errors
 
 
 def check_file(path: Path, results_root: Path) -> list[str]:
@@ -132,8 +294,12 @@ def check_file(path: Path, results_root: Path) -> list[str]:
         errors.append("results: must be a mapping")
         return errors
 
-    dataset = str(results_block.get("dataset", "")).strip()
-    if not dataset:
+    # Alias matching strips punctuation, including YAML collection delimiters.
+    name = results_block.get("dataset", "")
+    dataset = name.strip() if isinstance(name, str) else ""
+    if not isinstance(name, str):
+        errors.append("results.dataset must be a string.")
+    elif not dataset:
         errors.append("results.dataset is missing or empty")
     benchmark_entry = lookup_benchmark(dataset) if dataset else None
     if dataset and benchmark_entry is None:
@@ -144,8 +310,10 @@ def check_file(path: Path, results_root: Path) -> list[str]:
             f"BENCHMARKS in scripts/validate_yamls.py."
         )
 
+    if any(not isinstance(k, str) for k in results_block):
+        return [*errors, "results keys must be strings."]
     strategy_blocks: list[str] = [
-        str(k) for k, v in results_block.items()
+        k for k, v in results_block.items()
         if k not in RESERVED_RESULT_KEYS and isinstance(v, dict)
     ]
     if not strategy_blocks:
@@ -155,6 +323,9 @@ def check_file(path: Path, results_root: Path) -> list[str]:
         block = results_block[strat]
         if "accuracy" not in block:
             errors.append(f"results.{strat}.accuracy is missing")
+        elif benchmark_entry and benchmark_entry["canonical_id"] == "discovery":
+            # Checked together with the total and optional per-origin counts below.
+            continue
         elif not parse_accuracy(block.get("accuracy")):
             errors.append(
                 f"results.{strat}.accuracy could not be parsed: "
@@ -206,6 +377,9 @@ def check_file(path: Path, results_root: Path) -> list[str]:
             f"per-question examples are not allowed for this benchmark. "
             f"Remove the 'examples:' block before submitting."
         )
+
+    if benchmark_entry and benchmark_entry["canonical_id"] == "discovery":
+        errors.extend(check_discovery_summary(data))
 
     return errors
 
